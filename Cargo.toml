@@ -1,0 +1,8 @@
+[package]
+name = "better-agent"
+version = "0.0.1-alpha"
+edition = "2024"
+license = "MIT"
+description = "A better approach to building AI Agents (soon)"
+
+[dependencies]
