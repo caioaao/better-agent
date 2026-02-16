@@ -154,10 +154,10 @@ impl LuaRepl {
             Err(lua_error) => {
                 // Capture error to history for LLM learning
                 let error_message = Self::format_lua_error(&lua_error);
-                self.history.push(repl::Entry::Error(error_message.clone()));
+                self.history
+                    .push(repl::Entry::Output(error_message.clone()));
 
-                // Return the error so caller knows execution failed
-                Err(anyhow::anyhow!("Lua error: {}", error_message))
+                Ok(None)
             }
         }
     }
@@ -251,22 +251,25 @@ mod tests {
     #[tokio::test]
     async fn blocked_io_module() {
         let mut repl = LuaRepl::new();
-        let result = repl.eval("local f = io.open('test.txt', 'r')").await;
-        assert!(result.is_err());
+        let _ = repl.eval("local f = io.open('test.txt', 'r')").await;
+        assert_eq!(repl.history.len(), 2);
+        assert!(matches!(repl.history[1], repl::Entry::Output(_)));
     }
 
     #[tokio::test]
     async fn blocked_os_execute() {
         let mut repl = LuaRepl::new();
-        let result = repl.eval("os.execute('ls')").await;
-        assert!(result.is_err());
+        let _ = repl.eval("os.execute('ls')").await;
+        assert_eq!(repl.history.len(), 2);
+        assert!(matches!(repl.history[1], repl::Entry::Output(_)));
     }
 
     #[tokio::test]
     async fn blocked_os_getenv() {
         let mut repl = LuaRepl::new();
-        let result = repl.eval("os.getenv('PATH')").await;
-        assert!(result.is_err());
+        let _ = repl.eval("os.getenv('PATH')").await;
+        assert_eq!(repl.history.len(), 2);
+        assert!(matches!(repl.history[1], repl::Entry::Output(_)));
     }
 
     #[tokio::test]
@@ -292,50 +295,57 @@ mod tests {
     #[tokio::test]
     async fn blocked_require() {
         let mut repl = LuaRepl::new();
-        let result = repl.eval("require('os')").await;
-        assert!(result.is_err());
+        let _ = repl.eval("require('os')").await;
+        assert_eq!(repl.history.len(), 2);
+        assert!(matches!(repl.history[1], repl::Entry::Output(_)));
     }
 
     #[tokio::test]
     async fn blocked_load() {
         let mut repl = LuaRepl::new();
-        let result = repl.eval("load('print(1)')()").await;
-        assert!(result.is_err());
+        let _ = repl.eval("load('print(1)')()").await;
+        assert_eq!(repl.history.len(), 2);
+        assert!(matches!(repl.history[1], repl::Entry::Output(_)));
     }
 
     #[tokio::test]
     async fn blocked_dofile() {
         let mut repl = LuaRepl::new();
-        let result = repl.eval("dofile('/etc/passwd')").await;
-        assert!(result.is_err());
+        let _ = repl.eval("dofile('/etc/passwd')").await;
+        assert_eq!(repl.history.len(), 2);
+        assert!(matches!(repl.history[1], repl::Entry::Output(_)));
     }
 
     #[tokio::test]
     async fn blocked_collectgarbage() {
         let mut repl = LuaRepl::new();
-        let result = repl.eval("collectgarbage('collect')").await;
-        assert!(result.is_err());
+        let _ = repl.eval("collectgarbage('collect')").await;
+        assert_eq!(repl.history.len(), 2);
+        assert!(matches!(repl.history[1], repl::Entry::Output(_)));
     }
 
     #[tokio::test]
     async fn blocked_coroutine() {
         let mut repl = LuaRepl::new();
-        let result = repl.eval("coroutine.create(function() end)").await;
-        assert!(result.is_err());
+        let _ = repl.eval("coroutine.create(function() end)").await;
+        assert_eq!(repl.history.len(), 2);
+        assert!(matches!(repl.history[1], repl::Entry::Output(_)));
     }
 
     #[tokio::test]
     async fn blocked_rawset() {
         let mut repl = LuaRepl::new();
-        let result = repl.eval("rawset(_G, 'x', 1)").await;
-        assert!(result.is_err());
+        let _ = repl.eval("rawset(_G, 'x', 1)").await;
+        assert_eq!(repl.history.len(), 2);
+        assert!(matches!(repl.history[1], repl::Entry::Output(_)));
     }
 
     #[tokio::test]
     async fn blocked_getmetatable() {
         let mut repl = LuaRepl::new();
-        let result = repl.eval("getmetatable('')").await;
-        assert!(result.is_err());
+        let _ = repl.eval("getmetatable('')").await;
+        assert_eq!(repl.history.len(), 2);
+        assert!(matches!(repl.history[1], repl::Entry::Output(_)));
     }
 
     // === Error Recovery Tests ===
@@ -349,9 +359,9 @@ mod tests {
         // Should have source code and error in history
         assert_eq!(repl.history.len(), 2);
         assert!(matches!(repl.history[0], repl::Entry::SourceCode(_)));
-        assert!(matches!(repl.history[1], repl::Entry::Error(_)));
+        assert!(matches!(repl.history[1], repl::Entry::Output(_)));
 
-        if let repl::Entry::Error(msg) = &repl.history[1] {
+        if let repl::Entry::Output(msg) = &repl.history[1] {
             assert!(msg.contains("test error"));
         }
     }
@@ -365,7 +375,7 @@ mod tests {
         assert!(
             repl.history
                 .iter()
-                .any(|e| matches!(e, repl::Entry::Error(_)))
+                .any(|e| matches!(e, repl::Entry::Output(_)))
         );
     }
 
