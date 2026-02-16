@@ -28,6 +28,50 @@ impl LuaRepl {
         }
     }
 
+    /// Evaluates Lua code with error recovery to history.
+    pub async fn eval(&mut self, source_code: &str) -> anyhow::Result<Option<response::Response>> {
+        // Record source code in history
+        self.history
+            .push(repl::Entry::SourceCode(source_code.to_string()));
+
+        // Clear any previous response
+        if let Some(mut slot) = self.runtime.app_data_mut::<Option<response::Response>>() {
+            *slot = None;
+        }
+
+        // Clear output buffer
+        if let Some(mut buffer) = self.runtime.app_data_mut::<Vec<String>>() {
+            buffer.clear();
+        }
+
+        let result = self.runtime.load(source_code).exec_async().await;
+
+        // Drain output buffer to history
+        if let Some(mut buffer) = self.runtime.app_data_mut::<Vec<String>>() {
+            for output in buffer.drain(..) {
+                self.history.push(repl::Entry::Output(output));
+            }
+        }
+
+        match result {
+            Ok(()) => {
+                // Successful execution - extract response if any
+                Ok(self
+                    .runtime
+                    .app_data_mut::<Option<response::Response>>()
+                    .and_then(|mut slot| slot.take()))
+            }
+            Err(lua_error) => {
+                // Capture error to history for LLM learning
+                let error_message = Self::format_lua_error(&lua_error);
+                self.history
+                    .push(repl::Entry::Output(error_message.clone()));
+
+                Ok(None)
+            }
+        }
+    }
+
     /// Creates a sandboxed Lua runtime.
     fn create_sandboxed_runtime() -> mlua::Result<mlua::Lua> {
         let lua = mlua::Lua::new();
@@ -92,13 +136,44 @@ impl LuaRepl {
     }
 
     fn setup_agent(runtime: &mlua::Lua) {
-        // Initialize app_data slot for response
+        // Initialize app_data slots
         runtime.set_app_data::<Option<response::Response>>(None);
+        runtime.set_app_data::<Vec<String>>(Vec::new());
+
+        // Create custom print function that captures output
+        let print_fn = runtime
+            .create_function(|lua, args: mlua::Variadic<mlua::Value>| {
+                // Convert args to strings, join with tabs (like Lua's print)
+                let output: String = args
+                    .iter()
+                    .map(|v| {
+                        lua.coerce_string(v.clone())
+                            .ok()
+                            .flatten()
+                            .map(|s| s.to_string_lossy())
+                            .unwrap_or_else(|| "nil".to_string())
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\t");
+
+                // Append to output buffer
+                let mut buffer = lua
+                    .app_data_mut::<Vec<String>>()
+                    .expect("Output buffer not initialized");
+                buffer.push(output);
+
+                Ok(())
+            })
+            .expect("Failed to create print function");
+
+        runtime
+            .globals()
+            .set("print", print_fn)
+            .expect("Failed to set print");
 
         // Create agent.push_response function
         let push_response_fn = runtime
             .create_function(|lua, value: mlua::Value| {
-                // Convert Lua value to string via tostring()
                 let text: String = lua
                     .coerce_string(value)?
                     .map(|s| s.to_string_lossy())
@@ -134,39 +209,6 @@ impl LuaRepl {
             .globals()
             .set("agent", agent)
             .expect("Failed to register agent");
-    }
-
-    /// Evaluates Lua code with error recovery to history.
-    pub async fn eval(&mut self, source_code: &str) -> anyhow::Result<Option<response::Response>> {
-        // Record source code in history
-        self.history
-            .push(repl::Entry::SourceCode(source_code.to_string()));
-
-        // Clear any previous response
-        if let Some(mut slot) = self.runtime.app_data_mut::<Option<response::Response>>() {
-            *slot = None;
-        }
-
-        // Execute Lua code with error capture
-        let result = self.runtime.load(source_code).exec_async().await;
-
-        match result {
-            Ok(()) => {
-                // Successful execution - extract response if any
-                Ok(self
-                    .runtime
-                    .app_data_mut::<Option<response::Response>>()
-                    .and_then(|mut slot| slot.take()))
-            }
-            Err(lua_error) => {
-                // Capture error to history for LLM learning
-                let error_message = Self::format_lua_error(&lua_error);
-                self.history
-                    .push(repl::Entry::Output(error_message.clone()));
-
-                Ok(None)
-            }
-        }
     }
 
     /// Formats a Lua error for history storage and display.
@@ -394,12 +436,88 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn source_code_recorded_in_history() {
+    async fn eval_works_after_error() {
         let mut repl = LuaRepl::new();
-        let source = "local x = 42";
 
-        let _ = repl.eval(source).await;
+        let _ = repl.eval("error('test error')").await;
+        let response = repl.eval("local x = 42").await;
 
-        assert!(matches!(&repl.history[0], repl::Entry::SourceCode(s) if s == source));
+        assert!(response.is_ok());
+
+        // Should have source code and error in history
+        assert_eq!(repl.history.len(), 3);
+        assert!(matches!(repl.history[0], repl::Entry::SourceCode(_)));
+        assert!(matches!(repl.history[1], repl::Entry::Output(_)));
+        assert!(matches!(repl.history[2], repl::Entry::SourceCode(_)));
+
+        if let repl::Entry::Output(msg) = &repl.history[1] {
+            assert!(msg.contains("test error"));
+        }
+    }
+
+    // === Print Capture Tests ===
+
+    #[tokio::test]
+    async fn print_captured_in_history() {
+        let mut repl = LuaRepl::new();
+
+        let _ = repl.eval(r#"print("hello")"#).await;
+
+        // Should have source code and output
+        assert_eq!(repl.history.len(), 2);
+        assert!(matches!(&repl.history[0], repl::Entry::SourceCode(_)));
+        assert!(matches!(&repl.history[1], repl::Entry::Output(s) if s == "hello"));
+    }
+
+    #[tokio::test]
+    async fn multiple_prints_create_separate_entries() {
+        let mut repl = LuaRepl::new();
+
+        let _ = repl
+            .eval(
+                r#"
+            print("first")
+            print("second")
+            print("third")
+        "#,
+            )
+            .await;
+
+        // Should have source code + 3 outputs
+        assert_eq!(repl.history.len(), 4);
+        assert!(matches!(&repl.history[1], repl::Entry::Output(s) if s == "first"));
+        assert!(matches!(&repl.history[2], repl::Entry::Output(s) if s == "second"));
+        assert!(matches!(&repl.history[3], repl::Entry::Output(s) if s == "third"));
+    }
+
+    #[tokio::test]
+    async fn print_with_multiple_args_joins_with_tabs() {
+        let mut repl = LuaRepl::new();
+
+        let _ = repl.eval(r#"print("a", "b", "c")"#).await;
+
+        assert!(matches!(&repl.history[1], repl::Entry::Output(s) if s == "a\tb\tc"));
+    }
+
+    #[tokio::test]
+    async fn print_converts_numbers() {
+        let mut repl = LuaRepl::new();
+
+        let _ = repl.eval(r#"print(42)"#).await;
+
+        assert!(matches!(&repl.history[1], repl::Entry::Output(s) if s == "42"));
+    }
+
+    #[tokio::test]
+    async fn print_buffer_clears_between_evals() {
+        let mut repl = LuaRepl::new();
+
+        let _ = repl.eval(r#"print("first eval")"#).await;
+        let _ = repl.eval(r#"print("second eval")"#).await;
+
+        // Should have 4 entries: src1, out1, src2, out2
+        assert_eq!(repl.history.len(), 4);
+        assert!(matches!(&repl.history[1], repl::Entry::Output(s) if s == "first eval"));
+        assert!(matches!(&repl.history[3], repl::Entry::Output(s) if s == "second eval"));
     }
 }
