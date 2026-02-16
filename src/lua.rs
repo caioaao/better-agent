@@ -1,4 +1,5 @@
 use mlua::MultiValue;
+use tracing::{debug, instrument, trace, warn};
 
 use crate::{chat, repl, response};
 
@@ -54,6 +55,7 @@ impl LuaRepl {
     }
 
     /// Evaluates Lua code with error recovery to history.
+    #[instrument(skip(self), fields(code_len = source_code.len()))]
     pub async fn eval(&mut self, source_code: &str) -> anyhow::Result<Option<response::Response>> {
         // Record source code in history
         self.history
@@ -91,14 +93,21 @@ impl LuaRepl {
                 });
 
                 // Successful execution - extract response if any
-                Ok(self
+                let response = self
                     .runtime
                     .app_data_mut::<Option<response::Response>>()
-                    .and_then(|mut slot| slot.take()))
+                    .and_then(|mut slot| slot.take());
+
+                if response.is_some() {
+                    debug!("agent.push_response() called - response ready");
+                }
+
+                Ok(response)
             }
             Err(lua_error) => {
                 // Capture error to history for LLM learning
                 let error_message = Self::format_lua_error(&lua_error);
+                warn!(error = %error_message, "Lua execution error (captured to history)");
                 self.history
                     .push(repl::Entry::Output(error_message.clone()));
 
@@ -109,8 +118,10 @@ impl LuaRepl {
 
     /// Creates a sandboxed Lua runtime.
     fn create_sandboxed_runtime() -> mlua::Result<mlua::Lua> {
+        trace!("Creating sandboxed Lua runtime");
         let lua = mlua::Lua::new();
         Self::apply_sandbox(&lua)?;
+        trace!("Sandbox applied successfully");
         Ok(lua)
     }
 

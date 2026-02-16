@@ -9,6 +9,8 @@ description = "A better approach to building AI Agents (soon)"
 mlua = { version = "0.11.5", features = ["lua54", "async", "vendored"] }
 anyhow = "1.0"
 genai = "0.5.3"
+tracing = "0.1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "macros"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
