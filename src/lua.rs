@@ -95,8 +95,8 @@ impl LuaRepl {
         // Initialize app_data slot for response
         runtime.set_app_data::<Option<response::Response>>(None);
 
-        // Create agent.respond function
-        let respond_fn = runtime
+        // Create agent.push_response function
+        let push_response_fn = runtime
             .create_function(|lua, value: mlua::Value| {
                 // Convert Lua value to string via tostring()
                 let text: String = lua
@@ -104,25 +104,32 @@ impl LuaRepl {
                     .map(|s| s.to_string_lossy())
                     .unwrap_or_else(|| "nil".to_string());
 
-                // Store response (overwrites previous - last call wins)
+                // Append to response
                 let mut slot = lua
                     .app_data_mut::<Option<response::Response>>()
                     .expect("Response slot not initialized");
-                *slot = Some(response::Response {
-                    answer: vec![chat::MessageContent::Text(text)],
-                });
+                match slot.as_mut() {
+                    Some(response) => {
+                        response.answer.push(chat::MessageContent::Text(text));
+                    }
+                    None => {
+                        *slot = Some(response::Response {
+                            answer: vec![chat::MessageContent::Text(text)],
+                        });
+                    }
+                }
 
                 Ok(())
             })
-            .expect("Failed to create respond function");
+            .expect("Failed to create push_response function");
 
         // Create agent table and register globally
         let agent = runtime
             .create_table()
             .expect("Failed to create agent table");
         agent
-            .set("respond", respond_fn)
-            .expect("Failed to set respond");
+            .set("push_response", push_response_fn)
+            .expect("Failed to set push_response");
         runtime
             .globals()
             .set("agent", agent)
@@ -181,9 +188,9 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn agent_respond_returns_value() {
+    async fn agent_push_response_returns_value() {
         let mut repl = LuaRepl::new();
-        let result = repl.eval(r#"agent.respond("hello")"#).await.unwrap();
+        let result = repl.eval(r#"agent.push_response("hello")"#).await.unwrap();
 
         assert!(result.is_some());
         let response = result.unwrap();
@@ -194,7 +201,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_respond_returns_none() {
+    async fn no_push_response_returns_none() {
         let mut repl = LuaRepl::new();
         let result = repl.eval(r#"local x = 1 + 1"#).await.unwrap();
 
@@ -202,14 +209,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn last_respond_wins() {
+    async fn multiple_push_responses_accumulate() {
         let mut repl = LuaRepl::new();
         let result = repl
             .eval(
                 r#"
-                agent.respond("first")
-                agent.respond("second")
-                agent.respond("last")
+                agent.push_response("first")
+                agent.push_response("second")
+                agent.push_response("third")
             "#,
             )
             .await
@@ -217,17 +224,24 @@ mod tests {
 
         assert!(result.is_some());
         let response = result.unwrap();
+        assert_eq!(response.answer.len(), 3);
         match &response.answer[0] {
-            chat::MessageContent::Text(text) => assert_eq!(text, "last"),
+            chat::MessageContent::Text(text) => assert_eq!(text, "first"),
+        }
+        match &response.answer[1] {
+            chat::MessageContent::Text(text) => assert_eq!(text, "second"),
+        }
+        match &response.answer[2] {
+            chat::MessageContent::Text(text) => assert_eq!(text, "third"),
         }
     }
 
     #[tokio::test]
-    async fn respond_clears_between_evals() {
+    async fn push_response_clears_between_evals() {
         let mut repl = LuaRepl::new();
 
         // First eval with response
-        let result1 = repl.eval(r#"agent.respond("first")"#).await.unwrap();
+        let result1 = repl.eval(r#"agent.push_response("first")"#).await.unwrap();
         assert!(result1.is_some());
 
         // Second eval without response
@@ -236,9 +250,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn respond_converts_numbers_to_string() {
+    async fn push_response_converts_numbers_to_string() {
         let mut repl = LuaRepl::new();
-        let result = repl.eval(r#"agent.respond(42)"#).await.unwrap();
+        let result = repl.eval(r#"agent.push_response(42)"#).await.unwrap();
 
         assert!(result.is_some());
         match &result.unwrap().answer[0] {
@@ -276,7 +290,7 @@ mod tests {
     async fn allowed_os_time() {
         let mut repl = LuaRepl::new();
         let result = repl
-            .eval("agent.respond(tostring(os.time()))")
+            .eval("agent.push_response(tostring(os.time()))")
             .await
             .unwrap();
         assert!(result.is_some());
@@ -286,7 +300,7 @@ mod tests {
     async fn allowed_os_date() {
         let mut repl = LuaRepl::new();
         let result = repl
-            .eval("agent.respond(os.date('%Y-%m-%d'))")
+            .eval("agent.push_response(os.date('%Y-%m-%d'))")
             .await
             .unwrap();
         assert!(result.is_some());
