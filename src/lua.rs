@@ -550,4 +550,26 @@ mod tests {
         assert!(matches!(&repl.history[1], repl::Entry::Output(s) if s == "first eval"));
         assert!(matches!(&repl.history[3], repl::Entry::Output(s) if s == "second eval"));
     }
+
+    #[tokio::test]
+    async fn local_vars_dont_persist_between_evals() {
+        let mut repl = LuaRepl::new();
+        // First call has access to x
+        let _ = repl
+            .eval(
+                r#"
+        local x = 42
+        print("first eval:", x)
+        "#,
+            )
+            .await;
+
+        // Second call should not have access to `x` anymore
+        let _ = repl.eval(r#"print("second eval:", x)"#).await;
+
+        // Should have 4 entries: src1, out1, src2, out2
+        assert_eq!(repl.history.len(), 4);
+        assert!(matches!(&repl.history[1], repl::Entry::Output(s) if s == "first eval:\t42"));
+        assert!(matches!(&repl.history[3], repl::Entry::Output(s) if s == "second eval:\tnil"));
+    }
 }
