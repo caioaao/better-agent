@@ -1,3 +1,5 @@
+use mlua::MultiValue;
+
 use crate::{chat, repl, response};
 
 pub struct LuaRepl {
@@ -67,7 +69,11 @@ impl LuaRepl {
             buffer.clear();
         }
 
-        let result = self.runtime.load(source_code).exec_async().await;
+        let result = self
+            .runtime
+            .load(source_code)
+            .eval_async::<MultiValue>()
+            .await;
 
         // Drain output buffer to history
         if let Some(mut buffer) = self.runtime.app_data_mut::<Vec<String>>() {
@@ -77,7 +83,13 @@ impl LuaRepl {
         }
 
         match result {
-            Ok(()) => {
+            Ok(values) => {
+                // Add result of the evaluation to the output
+                values.iter().for_each(|value| {
+                    self.history
+                        .push(repl::Entry::Output(format!("{:#?}", value)))
+                });
+
                 // Successful execution - extract response if any
                 Ok(self
                     .runtime
@@ -571,5 +583,16 @@ mod tests {
         assert_eq!(repl.history.len(), 4);
         assert!(matches!(&repl.history[1], repl::Entry::Output(s) if s == "first eval:\t42"));
         assert!(matches!(&repl.history[3], repl::Entry::Output(s) if s == "second eval:\tnil"));
+    }
+
+    #[tokio::test]
+    async fn returned_expressions_go_to_output() {
+        let mut repl = LuaRepl::new();
+
+        let response = repl.eval(r#""Hi!""#).await;
+        assert!(matches!(response, Ok(None)));
+
+        assert_eq!(repl.history.len(), 2);
+        assert!(matches!(&repl.history[1], repl::Entry::Output(s) if s == r#""Hi!""#));
     }
 }
