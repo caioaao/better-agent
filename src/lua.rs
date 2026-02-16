@@ -1,11 +1,26 @@
+use std::collections::HashMap;
+
 use mlua::MultiValue;
 use tracing::{debug, instrument, trace, warn};
 
 use crate::{chat, repl, response};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LuaDocTyp {
+    Function,
+    Scope,
+}
+
+#[derive(Debug, Clone)]
+pub struct LuaDoc {
+    pub typ: LuaDocTyp,
+    pub description: String,
+}
+
 pub struct LuaRepl {
     pub history: Vec<repl::Entry>,
     pub runtime: mlua::Lua,
+    docs: HashMap<String, LuaDoc>,
 }
 
 impl LuaRepl {
@@ -14,10 +29,14 @@ impl LuaRepl {
         let runtime =
             Self::create_sandboxed_runtime().expect("Failed to create sandboxed Lua runtime");
         Self::setup_agent(&runtime);
-        Self {
+        let mut repl = Self {
             history: Vec::new(),
             runtime,
-        }
+            docs: HashMap::new(),
+        };
+        repl.setup_builtin_docs();
+        repl.sync_docs_to_lua();
+        repl
     }
 
     /// Creates a LuaRepl with a provided runtime.
@@ -25,10 +44,20 @@ impl LuaRepl {
     pub fn new_with(runtime: mlua::Lua) -> Self {
         Self::apply_sandbox(&runtime).expect("Failed to apply sandbox");
         Self::setup_agent(&runtime);
-        LuaRepl {
+        let mut repl = LuaRepl {
             history: Vec::new(),
             runtime,
-        }
+            docs: HashMap::new(),
+        };
+        repl.setup_builtin_docs();
+        repl.sync_docs_to_lua();
+        repl
+    }
+
+    /// Register documentation for a path (e.g., "agent.push_response").
+    pub fn register_docs(&mut self, path: &str, doc: LuaDoc) {
+        self.docs.insert(path.to_string(), doc);
+        self.sync_docs_to_lua();
     }
 
     /// Returns documentation for LLM agents about the Lua sandbox.
@@ -268,6 +297,228 @@ impl LuaRepl {
             }
             _ => format!("{}", error),
         }
+    }
+
+    /// Syncs the docs HashMap to the Lua runtime as a nested `docs` global table.
+    fn sync_docs_to_lua(&self) {
+        let lua = &self.runtime;
+        let docs_table = lua.create_table().expect("Failed to create docs table");
+
+        for (path, doc) in &self.docs {
+            self.set_nested_doc(&docs_table, path, doc);
+        }
+
+        lua.globals()
+            .set("docs", docs_table)
+            .expect("Failed to set docs global");
+    }
+
+    /// Sets a doc entry at a nested path (e.g., "agent.push_response" -> docs.agent.push_response).
+    fn set_nested_doc(&self, root: &mlua::Table, path: &str, doc: &LuaDoc) {
+        let lua = &self.runtime;
+        let parts: Vec<&str> = path.split('.').collect();
+
+        // Navigate/create intermediate tables
+        let mut current = root.clone();
+        for (i, part) in parts.iter().enumerate() {
+            if i == parts.len() - 1 {
+                // Last part: get or create table and set doc fields
+                let next: mlua::Value = current.get(*part).expect("Failed to get table");
+                let doc_table = match next {
+                    mlua::Value::Table(t) => t,
+                    mlua::Value::Nil => {
+                        let new_table = lua.create_table().expect("Failed to create doc table");
+                        current
+                            .set(*part, new_table.clone())
+                            .expect("Failed to set doc table");
+                        new_table
+                    }
+                    _ => panic!("Expected table at path segment: {}", part),
+                };
+                let typ_str = match doc.typ {
+                    LuaDocTyp::Function => "function",
+                    LuaDocTyp::Scope => "scope",
+                };
+                doc_table.set("typ", typ_str).expect("Failed to set typ");
+                doc_table
+                    .set("description", doc.description.as_str())
+                    .expect("Failed to set description");
+            } else {
+                // Intermediate part: get or create table
+                let next: mlua::Value = current.get(*part).expect("Failed to get table");
+                current = match next {
+                    mlua::Value::Table(t) => t,
+                    mlua::Value::Nil => {
+                        let new_table = lua.create_table().expect("Failed to create table");
+                        current
+                            .set(*part, new_table.clone())
+                            .expect("Failed to set table");
+                        new_table
+                    }
+                    _ => panic!("Expected table at path segment: {}", part),
+                };
+            }
+        }
+    }
+
+    /// Registers built-in documentation for the sandbox.
+    fn setup_builtin_docs(&mut self) {
+        // Agent scope
+        self.docs.insert(
+            "agent".to_string(),
+            LuaDoc {
+                typ: LuaDocTyp::Scope,
+                description: "Agent control functions".to_string(),
+            },
+        );
+        self.docs.insert(
+            "agent.push_response".to_string(),
+            LuaDoc {
+                typ: LuaDocTyp::Function,
+                description: "Returns a value from the agent. Multiple calls accumulate. Value is converted to string.".to_string(),
+            },
+        );
+
+        // Print function
+        self.docs.insert(
+            "print".to_string(),
+            LuaDoc {
+                typ: LuaDocTyp::Function,
+                description: "Prints values to output for debugging. Multiple args joined with tabs.".to_string(),
+            },
+        );
+
+        // OS module
+        self.docs.insert(
+            "os".to_string(),
+            LuaDoc {
+                typ: LuaDocTyp::Scope,
+                description: "Operating system functions (sandboxed)".to_string(),
+            },
+        );
+        self.docs.insert(
+            "os.time".to_string(),
+            LuaDoc {
+                typ: LuaDocTyp::Function,
+                description: "Returns current Unix timestamp".to_string(),
+            },
+        );
+        self.docs.insert(
+            "os.date".to_string(),
+            LuaDoc {
+                typ: LuaDocTyp::Function,
+                description: "Formats date/time. Usage: os.date(format, time?)".to_string(),
+            },
+        );
+
+        // Standard library scopes (no individual functions)
+        self.docs.insert(
+            "string".to_string(),
+            LuaDoc {
+                typ: LuaDocTyp::Scope,
+                description: "String manipulation functions".to_string(),
+            },
+        );
+        self.docs.insert(
+            "table".to_string(),
+            LuaDoc {
+                typ: LuaDocTyp::Scope,
+                description: "Table manipulation functions".to_string(),
+            },
+        );
+        self.docs.insert(
+            "math".to_string(),
+            LuaDoc {
+                typ: LuaDocTyp::Scope,
+                description: "Mathematical functions".to_string(),
+            },
+        );
+        self.docs.insert(
+            "utf8".to_string(),
+            LuaDoc {
+                typ: LuaDocTyp::Scope,
+                description: "UTF-8 support functions".to_string(),
+            },
+        );
+
+        // Built-in globals
+        self.docs.insert(
+            "type".to_string(),
+            LuaDoc {
+                typ: LuaDocTyp::Function,
+                description: "Returns the type of a value as a string".to_string(),
+            },
+        );
+        self.docs.insert(
+            "tonumber".to_string(),
+            LuaDoc {
+                typ: LuaDocTyp::Function,
+                description: "Converts a value to a number".to_string(),
+            },
+        );
+        self.docs.insert(
+            "tostring".to_string(),
+            LuaDoc {
+                typ: LuaDocTyp::Function,
+                description: "Converts a value to a string".to_string(),
+            },
+        );
+        self.docs.insert(
+            "pairs".to_string(),
+            LuaDoc {
+                typ: LuaDocTyp::Function,
+                description: "Iterator for all key-value pairs in a table".to_string(),
+            },
+        );
+        self.docs.insert(
+            "ipairs".to_string(),
+            LuaDoc {
+                typ: LuaDocTyp::Function,
+                description: "Iterator for integer keys 1, 2, ... in a table".to_string(),
+            },
+        );
+        self.docs.insert(
+            "next".to_string(),
+            LuaDoc {
+                typ: LuaDocTyp::Function,
+                description: "Returns next key-value pair in a table".to_string(),
+            },
+        );
+        self.docs.insert(
+            "select".to_string(),
+            LuaDoc {
+                typ: LuaDocTyp::Function,
+                description: "Returns arguments after index, or count with '#'".to_string(),
+            },
+        );
+        self.docs.insert(
+            "error".to_string(),
+            LuaDoc {
+                typ: LuaDocTyp::Function,
+                description: "Raises an error with a message".to_string(),
+            },
+        );
+        self.docs.insert(
+            "assert".to_string(),
+            LuaDoc {
+                typ: LuaDocTyp::Function,
+                description: "Raises error if condition is false".to_string(),
+            },
+        );
+        self.docs.insert(
+            "pcall".to_string(),
+            LuaDoc {
+                typ: LuaDocTyp::Function,
+                description: "Calls function in protected mode, returns success and result/error".to_string(),
+            },
+        );
+        self.docs.insert(
+            "xpcall".to_string(),
+            LuaDoc {
+                typ: LuaDocTyp::Function,
+                description: "Like pcall but with custom error handler".to_string(),
+            },
+        );
     }
 }
 
@@ -605,5 +856,104 @@ mod tests {
 
         assert_eq!(repl.history.len(), 2);
         assert!(matches!(&repl.history[1], repl::Entry::Output(s) if s == r#""Hi!""#));
+    }
+
+    // === Docs Table Tests ===
+
+    #[tokio::test]
+    async fn docs_table_exists() {
+        let mut repl = LuaRepl::new();
+        let result = repl
+            .eval("agent.push_response(type(docs))")
+            .await
+            .unwrap();
+        assert!(result.is_some());
+        match &result.unwrap().answer[0] {
+            chat::MessageContent::Text(text) => assert_eq!(text, "table"),
+        }
+    }
+
+    #[tokio::test]
+    async fn docs_has_nested_structure() {
+        let mut repl = LuaRepl::new();
+        let result = repl
+            .eval("agent.push_response(docs.agent.push_response.description)")
+            .await
+            .unwrap();
+        assert!(result.is_some());
+        match &result.unwrap().answer[0] {
+            chat::MessageContent::Text(text) => {
+                assert!(text.contains("Returns a value from the agent"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn docs_has_typ_field() {
+        let mut repl = LuaRepl::new();
+        let result = repl
+            .eval("agent.push_response(docs.agent.typ)")
+            .await
+            .unwrap();
+        assert!(result.is_some());
+        match &result.unwrap().answer[0] {
+            chat::MessageContent::Text(text) => assert_eq!(text, "scope"),
+        }
+
+        let mut repl2 = LuaRepl::new();
+        let result2 = repl2
+            .eval("agent.push_response(docs.print.typ)")
+            .await
+            .unwrap();
+        assert!(result2.is_some());
+        match &result2.unwrap().answer[0] {
+            chat::MessageContent::Text(text) => assert_eq!(text, "function"),
+        }
+    }
+
+    #[tokio::test]
+    async fn docs_register_custom_docs() {
+        let mut repl = LuaRepl::new();
+        repl.register_docs(
+            "custom.my_func",
+            LuaDoc {
+                typ: LuaDocTyp::Function,
+                description: "My custom function".to_string(),
+            },
+        );
+        let result = repl
+            .eval("agent.push_response(docs.custom.my_func.description)")
+            .await
+            .unwrap();
+        assert!(result.is_some());
+        match &result.unwrap().answer[0] {
+            chat::MessageContent::Text(text) => assert_eq!(text, "My custom function"),
+        }
+    }
+
+    #[tokio::test]
+    async fn docs_builtin_globals_documented() {
+        let mut repl = LuaRepl::new();
+        let result = repl
+            .eval("agent.push_response(docs.pairs.typ)")
+            .await
+            .unwrap();
+        assert!(result.is_some());
+        match &result.unwrap().answer[0] {
+            chat::MessageContent::Text(text) => assert_eq!(text, "function"),
+        }
+    }
+
+    #[tokio::test]
+    async fn docs_stdlib_scopes_documented() {
+        let mut repl = LuaRepl::new();
+        let result = repl
+            .eval("agent.push_response(docs.string.typ)")
+            .await
+            .unwrap();
+        assert!(result.is_some());
+        match &result.unwrap().answer[0] {
+            chat::MessageContent::Text(text) => assert_eq!(text, "scope"),
+        }
     }
 }
