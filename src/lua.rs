@@ -28,6 +28,29 @@ impl LuaRepl {
         }
     }
 
+    /// Returns documentation for LLM agents about the Lua sandbox.
+    pub fn agent_instructions() -> &'static str {
+        r#"<lua_runtime>
+  <task_completion>
+    Call agent.push_response(value) to return results. Multiple calls accumulate.
+    Use print(...) for debugging - output appears in your context.
+  </task_completion>
+
+  <environment>
+    Sandboxed Lua 5.4. Variables persist between executions.
+    Available: string, table, math, utf8, os.time(), os.date()
+    Blocked: io, require, load, debug, coroutines, metatables
+  </environment>
+
+  <example>
+    local sum = 0
+    for i = 1, 10 do sum = sum + i end
+    print("sum=" .. sum)  -- debugging
+    agent.push_response(sum)  -- returns 55
+  </example>
+</lua_runtime>"#
+    }
+
     /// Evaluates Lua code with error recovery to history.
     pub async fn eval(&mut self, source_code: &str) -> anyhow::Result<Option<response::Response>> {
         // Record source code in history
@@ -300,6 +323,13 @@ mod tests {
         match &result.unwrap().answer[0] {
             chat::MessageContent::Text(text) => assert_eq!(text, "42"),
         }
+    }
+
+    #[test]
+    fn agent_instructions_contains_key_docs() {
+        let instructions = LuaRepl::agent_instructions();
+        assert!(instructions.contains("agent.push_response"));
+        assert!(instructions.contains("print"));
     }
 
     // === Sandbox Verification Tests ===
