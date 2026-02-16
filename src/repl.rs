@@ -4,6 +4,7 @@ const TRUNCATION_LENGTH: usize = 10_000;
 pub enum Entry {
     Output(String),
     SourceCode(String),
+    Error(String),
 }
 
 pub fn format_history(log: &[Entry]) -> String {
@@ -26,6 +27,12 @@ fn format_entry(entry: &Entry) -> String {
         Entry::Output(content) => {
             format!(
                 "  <output>\n{}  </output>\n",
+                indent_lines(&maybe_truncate(content), "    ")
+            )
+        }
+        Entry::Error(content) => {
+            format!(
+                "  <error>\n{}  </error>\n",
                 indent_lines(&maybe_truncate(content), "    ")
             )
         }
