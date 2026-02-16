@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```bash
 cargo build          # Build the project
 cargo test           # Run all tests
-cargo test <name>    # Run a specific test (e.g., cargo test agent_respond)
+cargo test <name>    # Run a specific test (e.g., cargo test push_response)
 ```
 
 ## Architecture Overview
@@ -16,12 +16,12 @@ cargo test <name>    # Run a specific test (e.g., cargo test agent_respond)
 
 ### Core Components
 
-- **Agent** (`src/agent.rs`): Orchestrates the LLM-REPL loop. Calls LLM with query + REPL history, executes returned Lua, repeats until `agent.respond()` is called.
+- **Agent** (`src/agent.rs`): Orchestrates the LLM-REPL loop. Calls LLM with query + REPL history, executes returned Lua, repeats until `agent.push_response()` is called.
 
 - **LuaRepl** (`src/lua.rs`): Sandboxed Lua 5.4 runtime using mlua. Key features:
   - Sandbox: Blocks `io`, `require`, `load`, `dofile`, `debug`, `coroutine`, metatables, and dangerous `os` functions. Only `os.time` and `os.date` are allowed.
-  - Resource limits: 16MB memory, 1M instruction timeout to prevent infinite loops.
-  - `agent.respond(value)`: Lua function that signals completion and returns a response. Last call wins.
+  - TODO: Resource limits (memory, instruction timeout) not yet implemented.
+  - `agent.push_response(value)`: Lua function that signals completion. Multiple calls accumulate into `response.answer` Vec.
   - History tracking: Records all source code and errors for LLM context.
 
 - **REPL History** (`src/repl.rs`): Formats execution history as XML for LLM prompts. Truncates outputs >10k chars.
@@ -46,4 +46,35 @@ History format fed to LLM:
   <output>...</output>
   <error>...</error>
 </repl_history>
+```
+
+### Gotchas
+
+**Local variables don't persist between evals:**
+```lua
+-- First eval
+local x = 42
+-- Second eval
+print(x)  -- prints nil! Use global: x = 42
+```
+
+**Errors don't crash the REPL:**
+Lua errors are captured in history (for LLM context), not propagated as `Result::Err`. The REPL always returns `Ok(None)` on error.
+
+**Output truncation:**
+Only outputs (print/errors) are truncated at 10k chars. Source code is never truncated.
+
+**push_response converts to string:**
+`agent.push_response(42)` becomes `"42"` in the response.
+
+### Environment Variables
+
+- `OPENAI_API_KEY` - Required for OpenAI models (gpt-4o-mini, etc.)
+- `ANTHROPIC_API_KEY` - Required for Anthropic models (claude-3, etc.)
+
+### Example
+
+See `examples/basic.rs` for usage:
+```bash
+cargo run --example basic
 ```
